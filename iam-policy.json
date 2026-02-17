@@ -1,0 +1,21 @@
+{
+  "version": "2.0",
+  "statement": [
+    {
+      "effect": "allow",
+      "action": [
+        "cvm:DescribeInstances",
+        "cvm:StopInstances",
+        "cvm:StartInstances"
+      ],
+      "resource": "*"
+    },
+    {
+      "effect": "allow",
+      "action": [
+        "tag:DescribeResourcesByTags"
+      ],
+      "resource": "*"
+    }
+  ]
+}
