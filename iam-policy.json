@@ -6,7 +6,8 @@
       "action": [
         "cvm:DescribeInstances",
         "cvm:StopInstances",
-        "cvm:StartInstances"
+        "cvm:StartInstances",
+        "cvm:TerminateInstances"
       ],
       "resource": "*"
     },

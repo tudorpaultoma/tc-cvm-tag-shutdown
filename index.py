@@ -4,10 +4,14 @@
 """
 TC CVM Tag Auto-Management
 Automatically manages CVM instances based on tags and office hours:
-- TaggerAutoOff:YES - Instance will be stopped outside office hours
-- TaggerAutoStart:YES - Instance will be started at beginning of office hours
+- TaggerAutoOff:YES - Instance will be stopped outside office hours (required for stop)
+- TaggerAutoStart:YES - Instance will be started at beginning of office hours (optional, requires AutoOff)
+- TaggerTTL:<days> - Instance will be terminated after <days> days (requires TaggerCreated)
+- TaggerCreated:<date> - Instance creation date for TTL calculation
 
-Both tags must be present for any action to be taken.
+For stopping: Only TaggerAutoOff:YES is required.
+For starting: Both TaggerAutoOff:YES AND TaggerAutoStart:YES are required.
+TTL cleanup requires both TaggerTTL and TaggerCreated tags.
 """
 
 import os
@@ -62,6 +66,9 @@ def is_office_hours() -> bool:
     office_days_str = get_env('OFFICE_DAYS', '0,1,2,3,4')
     tz_offset = int(get_env('TIMEZONE_OFFSET', '8'))
     
+    # Log configuration for debugging
+    logger.info(f"Office hours config: start={start_time}, end={end_time}, days={office_days_str}, tz_offset={tz_offset}")
+    
     # Parse office days
     try:
         office_days = [int(d.strip()) for d in office_days_str.split(',')]
@@ -74,10 +81,15 @@ def is_office_hours() -> bool:
     tz = timezone(timedelta(hours=tz_offset))
     now = datetime.now(tz)
     
+    # Also log UTC time for reference
+    utc_now = datetime.utcnow()
+    logger.info(f"Current UTC time: {utc_now.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    logger.info(f"Current local time (UTC{tz_offset:+d}): {now.strftime('%Y-%m-%d %H:%M:%S')}")
+    
     # Check if today is an office day
     current_day = now.weekday()
     if current_day not in office_days:
-        logger.info(f"Not an office day: weekday={current_day}, office_days={office_days}")
+        logger.info(f"Not an office day: weekday={current_day} ({now.strftime('%A')}), office_days={office_days}")
         return False
     
     # Check if current time is within office hours
@@ -88,9 +100,10 @@ def is_office_hours() -> bool:
     is_office_time = start_minutes <= current_minutes < end_minutes
     
     logger.info(
-        f"Time check: current={now.strftime('%Y-%m-%d %H:%M %Z')}, "
+        f"Time check: current_time={now.strftime('%H:%M')}, "
         f"office_hours={start_time}-{end_time}, "
-        f"is_office_hours={is_office_time}"
+        f"is_office_hours={is_office_time}, "
+        f"current_minutes={current_minutes}, start={start_minutes}, end={end_minutes}"
     )
     
     return is_office_time
@@ -102,7 +115,7 @@ def build_credential() -> credential.Credential:
     
     Supports two authentication methods:
     1. Environment variables: TENCENTCLOUD_SECRET_ID and TENCENTCLOUD_SECRET_KEY
-    2. CAM role (when running in SCF)
+    2. CAM role (when running in SCF) - uses temporary credentials from SCF environment
     """
     secret_id = get_env('TENCENTCLOUD_SECRET_ID')
     secret_key = get_env('TENCENTCLOUD_SECRET_KEY')
@@ -110,9 +123,22 @@ def build_credential() -> credential.Credential:
     if secret_id and secret_key:
         logger.info("Using credential from environment variables")
         return credential.Credential(secret_id, secret_key)
-    else:
-        logger.info("Using credential from CAM role")
-        return credential.DefaultCredentialProvider().get_credential()
+    
+    # When running in SCF with CAM role, the temporary credentials are
+    # automatically injected into these environment variables by SCF runtime
+    scf_secret_id = os.environ.get('TENCENTCLOUD_SECRETID')
+    scf_secret_key = os.environ.get('TENCENTCLOUD_SECRETKEY')
+    scf_token = os.environ.get('TENCENTCLOUD_SESSIONTOKEN')
+    
+    if scf_secret_id and scf_secret_key and scf_token:
+        logger.info("Using credential from CAM role (SCF temporary credentials)")
+        return credential.Credential(scf_secret_id, scf_secret_key, scf_token)
+    
+    # Fallback error
+    raise ValueError(
+        "No credentials found. Either set TENCENTCLOUD_SECRET_ID/KEY environment variables "
+        "or attach a CAM role to the SCF function."
+    )
 
 
 def get_regions() -> List[str]:
@@ -120,7 +146,7 @@ def get_regions() -> List[str]:
     Get list of regions to check for CVM instances.
     
     Can be configured via REGIONS environment variable (comma-separated).
-    If not set, returns a default list of common regions.
+    If not set, returns all available Tencent Cloud regions.
     """
     regions_str = get_env('REGIONS')
     if regions_str:
@@ -128,25 +154,84 @@ def get_regions() -> List[str]:
         logger.info(f"Using configured regions: {regions}")
         return regions
     
-    # Default to common regions
+    # Default to all Tencent Cloud regions
     default_regions = [
+        # China Mainland
         'ap-beijing',
-        'ap-shanghai',
-        'ap-guangzhou',
         'ap-chengdu',
         'ap-chongqing',
+        'ap-guangzhou',
         'ap-nanjing',
+        'ap-shanghai',
+        'ap-shanghai-fsi',
+        'ap-shenzhen-fsi',
+        # Asia Pacific
+        'ap-bangkok',
         'ap-hongkong',
+        'ap-jakarta',
+        'ap-mumbai',
+        'ap-seoul',
         'ap-singapore',
+        'ap-tokyo',
+        # Europe
+        'eu-frankfurt',
+        'eu-moscow',
+        # North America
+        'na-ashburn',
+        'na-siliconvalley',
+        'na-toronto',
+        # South America
+        'sa-saopaulo',
     ]
-    logger.info(f"Using default regions: {default_regions}")
+    logger.info(f"Using all Tencent Cloud regions ({len(default_regions)} regions)")
     return default_regions
 
 
-def get_tagged_instances(region: str, cred: credential.Credential) -> List[Dict[str, Any]]:
+def get_instances_for_stop(region: str, cred: credential.Credential) -> List[Dict[str, Any]]:
     """
-    Get all CVM instances with both TaggerAutoOff:YES AND TaggerAutoStart:YES tags.
-    Only instances with both tags will be managed by this function.
+    Get all CVM instances with TaggerAutoOff:YES tag for stopping.
+    Only requires TaggerAutoOff:YES - AutoStart value doesn't matter for stopping.
+    """
+    try:
+        # Create tag client
+        http_profile = HttpProfile()
+        http_profile.endpoint = "tag.tencentcloudapi.com"
+        client_profile = ClientProfile()
+        client_profile.httpProfile = http_profile
+        
+        client = tag_client.TagClient(cred, "", client_profile)
+        
+        # Query resources with TaggerAutoOff:YES tag
+        req = tag_models.DescribeResourcesByTagsRequest()
+        params = {
+            "TagFilters": [
+                {
+                    "TagKey": "TaggerAutoOff",
+                    "TagValue": ["YES"]
+                }
+            ],
+            "ResourceRegion": region,
+            "ServiceType": "cvm"
+        }
+        req.from_json_string(json.dumps(params))
+        
+        resp = client.DescribeResourcesByTags(req)
+        result = json.loads(resp.to_json_string())
+        
+        rows = result.get('Rows', [])
+        logger.info(f"Found {len(rows)} instances with TaggerAutoOff:YES in {region}")
+        
+        return rows
+    
+    except Exception as e:
+        logger.error(f"Error querying instances for stop in {region}: {e}")
+        return []
+
+
+def get_instances_for_start(region: str, cred: credential.Credential) -> List[Dict[str, Any]]:
+    """
+    Get all CVM instances with both TaggerAutoOff:YES AND TaggerAutoStart:YES tags for starting.
+    Requires BOTH tags to auto-start instances.
     """
     try:
         # Create tag client
@@ -184,8 +269,16 @@ def get_tagged_instances(region: str, cred: credential.Credential) -> List[Dict[
         return rows
     
     except Exception as e:
-        logger.error(f"Error querying tagged instances in {region}: {e}")
+        logger.error(f"Error querying instances for start in {region}: {e}")
         return []
+
+
+def get_tagged_instances(region: str, cred: credential.Credential) -> List[Dict[str, Any]]:
+    """
+    DEPRECATED: Use get_instances_for_stop() or get_instances_for_start() instead.
+    Kept for backward compatibility.
+    """
+    return get_instances_for_start(region, cred)
 
 
 def get_instance_status(instance_ids: List[str], region: str, cred: credential.Credential) -> Dict[str, str]:
@@ -311,12 +404,236 @@ def start_instances(instance_ids: List[str], region: str, cred: credential.Crede
         return False
 
 
+def terminate_instances(instance_ids: List[str], region: str, cred: credential.Credential) -> bool:
+    """
+    Terminate (delete) CVM instances.
+    
+    Returns True if successful, False otherwise.
+    WARNING: This action is irreversible!
+    """
+    if not instance_ids:
+        return True
+    
+    # Check if dry run mode is enabled
+    dry_run = get_env('DRY_RUN', 'false').lower() == 'true'
+    
+    if dry_run:
+        logger.warning(f"[DRY RUN] Would TERMINATE {len(instance_ids)} instances in {region}: {instance_ids}")
+        return True
+    
+    try:
+        http_profile = HttpProfile()
+        http_profile.endpoint = "cvm.tencentcloudapi.com"
+        client_profile = ClientProfile()
+        client_profile.httpProfile = http_profile
+        
+        client = cvm_client.CvmClient(cred, region, client_profile)
+        
+        req = cvm_models.TerminateInstancesRequest()
+        params = {
+            "InstanceIds": instance_ids
+        }
+        req.from_json_string(json.dumps(params))
+        
+        resp = client.TerminateInstances(req)
+        logger.warning(f"Successfully initiated TERMINATION for {len(instance_ids)} instances in {region}")
+        logger.debug(f"Terminate response: {resp.to_json_string()}")
+        
+        return True
+    
+    except Exception as e:
+        logger.error(f"Error terminating instances in {region}: {e}")
+        return False
+
+
+def get_ttl_instances(region: str, cred: credential.Credential) -> List[Dict[str, Any]]:
+    """
+    Get instances with TaggerTTL tag for deletion check.
+    
+    Returns list of instances with their tags.
+    """
+    try:
+        http_profile = HttpProfile()
+        http_profile.endpoint = "tag.tencentcloudapi.com"
+        client_profile = ClientProfile()
+        client_profile.httpProfile = http_profile
+        
+        client = tag_client.TagClient(cred, "", client_profile)
+        
+        req = tag_models.DescribeResourcesByTagsRequest()
+        params = {
+            "TagFilters": [
+                {
+                    "TagKey": "TaggerTTL"
+                }
+            ],
+            "ResourceRegion": region,
+            "ServiceType": "cvm"
+        }
+        req.from_json_string(json.dumps(params))
+        
+        resp = client.DescribeResourcesByTags(req)
+        result = json.loads(resp.to_json_string())
+        
+        rows = result.get('Rows', [])
+        logger.info(f"Found {len(rows)} instances with TaggerTTL tag in {region}")
+        
+        return rows
+    
+    except Exception as e:
+        logger.error(f"Error querying TTL instances in {region}: {e}")
+        return []
+
+
+def parse_instance_tags(tagged_resource: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Parse tags from a tagged resource into a dict.
+    
+    Returns dict of tag_key -> tag_value
+    """
+    tags = {}
+    for tag in tagged_resource.get('Tags', []):
+        tag_key = tag.get('TagKey')
+        tag_value = tag.get('TagValue')
+        if tag_key and tag_value:
+            tags[tag_key] = tag_value
+    return tags
+
+
+def is_instance_expired(tags: Dict[str, str]) -> tuple[bool, str]:
+    """
+    Check if instance has exceeded its TTL.
+    
+    Args:
+        tags: Dict of tag_key -> tag_value
+    
+    Returns:
+        Tuple of (is_expired: bool, reason: str)
+    """
+    # Check if TaggerTTL tag exists - REQUIRED
+    ttl_str = tags.get('TaggerTTL')
+    if not ttl_str:
+        return False, "No TaggerTTL tag found - skipping"
+    
+    # Parse TTL value (in days)
+    try:
+        ttl_days = int(ttl_str)
+    except ValueError:
+        logger.warning(f"Invalid TaggerTTL value '{ttl_str}', skipping instance")
+        return False, f"Invalid TaggerTTL value: {ttl_str}"
+    
+    # Check if TaggerCreated tag exists - REQUIRED
+    created_str = tags.get('TaggerCreated')
+    if not created_str:
+        return False, "No TaggerCreated tag found - skipping"
+    
+    try:
+        # Parse creation date (expecting ISO format or YYYY-MM-DD)
+        if 'T' in created_str:
+            created_date = datetime.fromisoformat(created_str.replace('Z', '+00:00'))
+        else:
+            created_date = datetime.strptime(created_str, '%Y-%m-%d')
+        
+        # Calculate age in days
+        now = datetime.now(created_date.tzinfo) if created_date.tzinfo else datetime.now()
+        age_days = (now - created_date).days
+        
+        is_expired = age_days >= ttl_days
+        reason = f"Age: {age_days} days, TTL: {ttl_days} days"
+        
+        logger.info(f"Instance age check: {reason}, expired={is_expired}")
+        return is_expired, reason
+    
+    except Exception as e:
+        logger.error(f"Error parsing TaggerCreated date '{created_str}': {e}")
+        return False, f"Date parse error: {e}"
+
+
+def process_ttl_region(region: str, cred: credential.Credential) -> Dict[str, Any]:
+    """
+    Process TTL cleanup for a specific region.
+    
+    Terminates instances that have exceeded their TTL based on:
+    - TaggerTTL: Number of days (default 7)
+    - TaggerCreated: Instance creation date
+    """
+    logger.info(f"Processing TTL cleanup for region: {region}")
+    
+    stats = {
+        'region': region,
+        'total_checked': 0,
+        'expired': 0,
+        'terminated': 0,
+        'failed': 0,
+        'skipped': 0,
+        'instance_ids': []
+    }
+    
+    try:
+        # Get instances with TaggerTTL tag
+        ttl_instances = get_ttl_instances(region, cred)
+        stats['total_checked'] = len(ttl_instances)
+        
+        if not ttl_instances:
+            logger.info(f"No instances with TaggerTTL found in {region}")
+            return stats
+        
+        # Check each instance for expiration
+        expired_instance_ids = []
+        
+        for instance_resource in ttl_instances:
+            resource_id = instance_resource.get('ResourceId')
+            if not resource_id:
+                continue
+            
+            # Parse tags
+            tags = parse_instance_tags(instance_resource)
+            
+            # Check if expired
+            is_expired, reason = is_instance_expired(tags)
+            
+            if is_expired:
+                logger.warning(f"Instance {resource_id} is EXPIRED: {reason}")
+                expired_instance_ids.append(resource_id)
+                stats['expired'] += 1
+                stats['instance_ids'].append({
+                    'instance_id': resource_id,
+                    'reason': reason,
+                    'tags': tags
+                })
+            else:
+                logger.info(f"Instance {resource_id} not expired: {reason}")
+                stats['skipped'] += 1
+        
+        # Terminate expired instances
+        if expired_instance_ids:
+            logger.warning(f"Terminating {len(expired_instance_ids)} expired instances in {region}")
+            success = terminate_instances(expired_instance_ids, region, cred)
+            
+            if success:
+                stats['terminated'] = len(expired_instance_ids)
+            else:
+                stats['failed'] = len(expired_instance_ids)
+        
+        logger.info(
+            f"TTL cleanup completed for {region}: "
+            f"checked={stats['total_checked']}, expired={stats['expired']}, "
+            f"terminated={stats['terminated']}, failed={stats['failed']}"
+        )
+    
+    except Exception as e:
+        logger.error(f"Error processing TTL in region {region}: {e}", exc_info=True)
+        stats['error'] = str(e)
+    
+    return stats
+
+
 def process_region(region: str, cred: credential.Credential, in_office_hours: bool) -> Dict[str, Any]:
     """
     Process all tagged instances in a specific region.
     
-    If in_office_hours=True: Start stopped instances
-    If in_office_hours=False: Stop running instances
+    If in_office_hours=True: Start stopped instances (requires TaggerAutoOff:YES AND TaggerAutoStart:YES)
+    If in_office_hours=False: Stop running instances (requires only TaggerAutoOff:YES)
     
     Returns statistics about the operation.
     """
@@ -333,22 +650,48 @@ def process_region(region: str, cred: credential.Credential, in_office_hours: bo
         'instance_ids': []
     }
     
-    # Get instances with both required tags
-    tagged_instances = get_tagged_instances(region, cred)
+    # Get instances based on action
+    if in_office_hours:
+        # For starting: requires BOTH TaggerAutoOff:YES AND TaggerAutoStart:YES
+        tagged_instances = get_instances_for_start(region, cred)
+        action = "start"
+    else:
+        # For stopping: requires only TaggerAutoOff:YES
+        tagged_instances = get_instances_for_stop(region, cred)
+        action = "stop"
+    
     stats['total_tagged'] = len(tagged_instances)
     
     if not tagged_instances:
-        logger.info(f"No tagged instances found in {region}")
+        logger.info(f"No instances found for {action} in {region}")
         return stats
     
     # Extract instance IDs
     instance_ids = []
     for row in tagged_instances:
-        resource_id = row.get('Resource')
-        if resource_id and '/' in resource_id:
+        # Try different possible field names
+        resource_id = row.get('Resource') or row.get('ResourceId')
+        
+        if not resource_id:
+            logger.warning(f"No Resource/ResourceId field in row: {row}")
+            continue
+            
+        if '/' in resource_id:
             # Resource format: qcs::cvm:region:uin/xxxxx:instance/ins-xxxxx
             instance_id = resource_id.split('/')[-1]
-            instance_ids.append(instance_id)
+            # Only add if it's a valid instance ID
+            if instance_id.startswith('ins-'):
+                instance_ids.append(instance_id)
+                logger.info(f"Extracted instance ID: {instance_id} from {resource_id}")
+            else:
+                logger.info(f"Skipping non-instance resource: {resource_id}")
+        else:
+            # Maybe it's already just the instance ID
+            if resource_id.startswith('ins-'):
+                instance_ids.append(resource_id)
+                logger.info(f"Using direct instance ID: {resource_id}")
+            else:
+                logger.info(f"Skipping non-instance resource ID: {resource_id}")
     
     stats['instance_ids'] = instance_ids
     
@@ -360,7 +703,7 @@ def process_region(region: str, cred: credential.Credential, in_office_hours: bo
     status_map = get_instance_status(instance_ids, region, cred)
     
     if in_office_hours:
-        # During office hours: START stopped instances
+        # During office hours: START stopped instances (requires both tags)
         instances_to_start = []
         for instance_id in instance_ids:
             status = status_map.get(instance_id, 'UNKNOWN')
@@ -384,7 +727,7 @@ def process_region(region: str, cred: credential.Credential, in_office_hours: bo
             logger.info(f"No stopped instances to start in {region}")
     
     else:
-        # Outside office hours: STOP running instances
+        # Outside office hours: STOP running instances (only needs TaggerAutoOff:YES)
         instances_to_stop = []
         for instance_id in instance_ids:
             status = status_map.get(instance_id, 'UNKNOWN')
@@ -414,13 +757,16 @@ def main_handler(event, context):
     """
     Main SCF handler function.
     
-    This function is called by Tencent Cloud SCF on a schedule (e.g., every 15-30 minutes).
+    This function is called by Tencent Cloud SCF on a schedule (e.g., every 30 minutes).
     
     Action based on office hours:
     - IN office hours: Starts instances with TaggerAutoOff:YES AND TaggerAutoStart:YES
-    - OUTSIDE office hours: Stops instances with TaggerAutoOff:YES AND TaggerAutoStart:YES
+    - OUTSIDE office hours: Stops instances with TaggerAutoOff:YES (AutoStart not required)
     
-    Instances without BOTH tags are not affected.
+    Additionally, checks for expired instances with TaggerTTL and TaggerCreated tags
+    and terminates them if they exceed their TTL.
+    
+    Instances without required tags are not affected.
     """
     logger.info("=" * 80)
     logger.info("TC CVM Tag Auto-Management - Start")
@@ -446,7 +792,7 @@ def main_handler(event, context):
         # Get regions to process
         regions = get_regions()
         
-        # Process each region
+        # Process each region for start/stop
         all_stats = []
         total_started = 0
         total_stopped = 0
@@ -466,6 +812,50 @@ def main_handler(event, context):
                     'error': str(e)
                 })
         
+        # Process TTL cleanup for each region
+        logger.info("=" * 80)
+        logger.info("Starting TTL cleanup process")
+        logger.info("=" * 80)
+        
+        ttl_stats = []
+        total_ttl_checked = 0
+        total_ttl_expired = 0
+        total_ttl_terminated = 0
+        total_ttl_failed = 0
+        
+        for region in regions:
+            try:
+                ttl_region_stats = process_ttl_region(region, cred)
+                ttl_stats.append(ttl_region_stats)
+                total_ttl_checked += ttl_region_stats.get('total_checked', 0)
+                total_ttl_expired += ttl_region_stats.get('expired', 0)
+                total_ttl_terminated += ttl_region_stats.get('terminated', 0)
+                total_ttl_failed += ttl_region_stats.get('failed', 0)
+            except Exception as e:
+                logger.error(f"Error processing TTL in region {region}: {e}")
+                ttl_stats.append({
+                    'region': region,
+                    'error': str(e)
+                })
+        
+        # Add debug info about time calculation
+        from datetime import timezone, timedelta
+        tz_offset = int(get_env('TIMEZONE_OFFSET', '8'))
+        tz = timezone(timedelta(hours=tz_offset))
+        now = datetime.now(tz)
+        utc_now = datetime.utcnow()
+        
+        debug_info = {
+            'utc_time': utc_now.strftime('%Y-%m-%d %H:%M:%S UTC'),
+            'local_time': now.strftime('%Y-%m-%d %H:%M:%S'),
+            'timezone_offset': tz_offset,
+            'office_hours_start': get_env('OFFICE_HOURS_START', '09:00'),
+            'office_hours_end': get_env('OFFICE_HOURS_END', '18:00'),
+            'office_days': get_env('OFFICE_DAYS', '0,1,2,3,4'),
+            'current_weekday': now.weekday(),
+            'current_time': now.strftime('%H:%M')
+        }
+        
         # Prepare response
         response = {
             'statusCode': 200,
@@ -473,15 +863,27 @@ def main_handler(event, context):
                 'message': f'Auto-management completed: {action}',
                 'action': action,
                 'office_hours': in_office_hours,
-                'total_started': total_started,
-                'total_stopped': total_stopped,
-                'total_failed': total_failed,
-                'regions': all_stats
+                'debug': debug_info,
+                'start_stop': {
+                    'total_started': total_started,
+                    'total_stopped': total_stopped,
+                    'total_failed': total_failed,
+                    'regions': all_stats
+                },
+                'ttl_cleanup': {
+                    'total_checked': total_ttl_checked,
+                    'total_expired': total_ttl_expired,
+                    'total_terminated': total_ttl_terminated,
+                    'total_failed': total_ttl_failed,
+                    'regions': ttl_stats
+                }
             }, ensure_ascii=False, indent=2)
         }
         
         logger.info("=" * 80)
-        logger.info(f"TC CVM Tag Auto-Management - Complete: started={total_started}, stopped={total_stopped}, failed={total_failed}")
+        logger.info(f"TC CVM Tag Auto-Management - Complete")
+        logger.info(f"Start/Stop: started={total_started}, stopped={total_stopped}, failed={total_failed}")
+        logger.info(f"TTL Cleanup: checked={total_ttl_checked}, expired={total_ttl_expired}, terminated={total_ttl_terminated}, failed={total_ttl_failed}")
         logger.info("=" * 80)
         
         return response

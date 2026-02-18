@@ -1,23 +1,35 @@
 # TC CVM Tag Auto-Management
 
 Automatically manages Tencent Cloud CVM instances based on tags and office hours:
-- **Starts** instances at the beginning of office hours
-- **Stops** instances outside office hours
+- **Stops** instances outside office hours (auto-shutdown)
+- **Starts** instances at the beginning of office hours (opt-in auto-start)
+- **Terminates** instances that exceed their Time-To-Live (TTL)
 
 ## Overview
 
-This Serverless Cloud Function (SCF) works in conjunction with the [tc-tagger-function](https://github.com/tudorpaultoma/tc-tagger-function) to manage CVM lifecycle based on a **two-tag system**:
+This Serverless Cloud Function (SCF) works in conjunction with the [tc-tagger-function](https://github.com/tudorpaultoma/tc-tagger-function) to manage CVM lifecycle based on tags:
 
-- **TaggerAutoOff:YES** - Instance will be stopped outside office hours
-- **TaggerAutoStart:YES** - Instance will be started at beginning of office hours
+### Start/Stop Management
+- **TaggerAutoOff:YES** - Instance will be stopped outside office hours (required)
+- **TaggerAutoStart:YES** - Instance will be started during office hours (optional)
 
-**BOTH tags must be present** for any action to be taken. Instances without both tags are never affected.
+**For stopping:** Only `TaggerAutoOff:YES` is required.  
+**For starting:** Both `TaggerAutoOff:YES` AND `TaggerAutoStart:YES` are required.
+
+This allows you to auto-shutdown instances while keeping manual control over starting them.
+
+### TTL (Time-To-Live) Management
+- **TaggerTTL:&lt;days&gt;** - Number of days before instance is terminated (no default)
+- **TaggerCreated:&lt;date&gt;** - Instance creation date (ISO format or YYYY-MM-DD)
+
+**BOTH TTL tags must be present** for automatic termination. Instances are deleted when age ≥ TTL.
 
 ## Features
 
 - ✅ **Automatic Start & Stop**: Manages instances based on office hours
+- ✅ **TTL Cleanup**: Automatically terminates expired instances
 - ✅ **Two-Tag System**: Only affects instances with BOTH required tags
-- ✅ **Multi-Region Support**: Can process instances across multiple regions
+- ✅ **Multi-Region Support**: Can process instances across all 22 global regions
 - ✅ **Configurable Schedule**: Flexible office hours and days configuration
 - ✅ **Timezone Support**: Configurable timezone offset
 - ✅ **Stop Charging**: Uses `STOP_CHARGING` mode to stop billing when instance is stopped
@@ -26,23 +38,40 @@ This Serverless Cloud Function (SCF) works in conjunction with the [tc-tagger-fu
 
 ## How It Works
 
-### Two-Tag System
+### Start/Stop Tag System
 
-| TaggerAutoOff | TaggerAutoStart | Behavior |
-|---------------|-----------------|----------|
-| ✅ YES | ✅ YES | **Fully managed**: Auto-start during office hours, auto-stop outside |
-| ✅ YES | ❌ (missing) | **No action**: Both tags required |
-| ❌ (missing) | ✅ YES | **No action**: Both tags required |
-| ❌ (missing) | ❌ (missing) | **No action**: Instance not managed |
+| TaggerAutoOff | TaggerAutoStart | Stop Behavior | Start Behavior |
+|---------------|-----------------|---------------|----------------|
+| ✅ YES | ✅ YES | **Stops** outside office hours | **Starts** during office hours |
+| ✅ YES | ❌ NO (or missing) | **Stops** outside office hours | Manual start only |
+| ❌ (missing) | ✅ YES | **No action** | **No action** |
+| ❌ (missing) | ❌ (missing) | **No action** | **No action** |
+
+### TTL System (Auto-Termination)
+
+| TaggerTTL | TaggerCreated | Behavior |
+|-----------|---------------|----------|
+| ✅ 7 | ✅ 2025-02-10 | Instance terminated after 7 days (on 2025-02-17) |
+| ✅ 30 | ✅ 2025-01-01T10:00:00Z | Instance terminated after 30 days |
+| ✅ 7 | ❌ (missing) | **No action**: Both TTL tags required |
+| ❌ (missing) | ✅ 2025-02-10 | **No action**: Both TTL tags required (no default) |
+| ❌ (missing) | ❌ (missing) | **No action**: Instance not managed by TTL |
 
 ### Workflow
 
-1. Function is triggered on a schedule (e.g., every 15-30 minutes via Timer trigger)
-2. Checks if current time is within configured office hours
-3. Queries all CVM instances across configured regions with **BOTH** tags
-4. Based on time:
-   - **IN office hours**: Starts all stopped instances
-   - **OUTSIDE office hours**: Stops all running instances
+1. Function is triggered on a schedule (e.g., every 30 minutes via Timer trigger)
+2. **Start/Stop Phase:**
+   - Checks if current time is within configured office hours
+   - Queries all CVM instances across configured regions with **BOTH** start/stop tags
+   - Based on time:
+     - **IN office hours**: Starts all stopped instances
+     - **OUTSIDE office hours**: Stops all running instances
+3. **TTL Cleanup Phase:**
+   - Queries all CVM instances with `TaggerTTL` tag
+   - For each instance with both TTL tags:
+     - Calculates age: `current_date - TaggerCreated`
+     - If `age >= TaggerTTL`: **Terminates instance** (irreversible!)
+   - Skips instances missing `TaggerCreated` tag
 
 ## Prerequisites
 
@@ -81,8 +110,8 @@ This creates `scf-cvm-shutdown.zip` with all dependencies included.
 | `OFFICE_HOURS_END` | No | `18:00` | Office hours end time (HH:MM format) |
 | `OFFICE_DAYS` | No | `0,1,2,3,4` | Office days (0=Monday, 6=Sunday) |
 | `TIMEZONE_OFFSET` | No | `8` | Hours offset from UTC (8 for Beijing/Shanghai) |
-| `REGIONS` | No | Auto-detect | Comma-separated list of regions (e.g., `ap-beijing,ap-shanghai`) |
-| `DRY_RUN` | No | `false` | Set to `true` to test without stopping instances |
+| `REGIONS` | No | All regions (22) | Comma-separated list to limit scope (e.g., `ap-beijing,ap-shanghai`) |
+| `DRY_RUN` | No | `false` | Set to `true` to test without affecting instances |
 | `TENCENTCLOUD_SECRET_ID` | No | - | Secret ID (only for local testing, use CAM role in SCF) |
 | `TENCENTCLOUD_SECRET_KEY` | No | - | Secret Key (only for local testing, use CAM role in SCF) |
 
@@ -99,7 +128,8 @@ Create a CAM role with the following permissions and attach it to the SCF functi
       "action": [
         "cvm:DescribeInstances",
         "cvm:StopInstances",
-        "cvm:StartInstances"
+        "cvm:StartInstances",
+        "cvm:TerminateInstances"
       ],
       "resource": "*"
     },
@@ -114,15 +144,30 @@ Create a CAM role with the following permissions and attach it to the SCF functi
 }
 ```
 
+**Permissions Explained:**
+- `cvm:DescribeInstances` - Query instance status
+- `cvm:StopInstances` - Stop running instances
+- `cvm:StartInstances` - Start stopped instances
+- `cvm:TerminateInstances` - **Delete expired instances (TTL feature)**
+- `tag:DescribeResourcesByTags` - Query instances by tags
+
 ### 5. Configure Timer Trigger
 
 Add a Timer trigger with cron expression:
 
-- **Every 30 minutes**: `0 */30 * * * * *` (recommended)
+**Recommended (outside office hours only):**
+- **Every 30 min (18:00-08:00, weekdays)**: `0 */30 1-15 * * 1-5 *` (for UTC+8 Germany winter)
+- **Every hour (outside hours)**: `0 0 1-15 * * 1-5 *`
+
+**Alternative (all day):**
+- **Every 30 minutes**: `0 */30 * * * * *`
 - **Every 15 minutes**: `0 */15 * * * * *`
 - **Every hour**: `0 * * * * * *`
 
-**Note**: More frequent checks ensure instances start/stop closer to configured times.
+**Note**: 
+- Running outside office hours only saves execution costs (instances are already running during work hours)
+- More frequent checks ensure instances start/stop closer to configured times
+- TTL cleanup runs every time regardless of office hours
 
 ## Configuration Examples
 
@@ -154,13 +199,56 @@ TIMEZONE_OFFSET=8
 - 8:00 PM Mon-Sat: Auto-stop
 - Sunday: Instances remain stopped
 
-### Example 3: Specific Regions Only
+### Example 3: Specific Regions Only (Optional)
+
+By default, the function checks **all 22 Tencent Cloud regions**. To limit scope:
 
 ```bash
 REGIONS=ap-beijing,ap-shanghai,ap-guangzhou
 ```
 
-### Example 4: Dry Run for Testing
+**Available regions:**
+- China: `ap-beijing`, `ap-chengdu`, `ap-chongqing`, `ap-guangzhou`, `ap-nanjing`, `ap-shanghai`, `ap-shanghai-fsi`, `ap-shenzhen-fsi`
+- Asia Pacific: `ap-bangkok`, `ap-hongkong`, `ap-jakarta`, `ap-mumbai`, `ap-seoul`, `ap-singapore`, `ap-tokyo`
+- Europe: `eu-frankfurt`, `eu-moscow`
+- North America: `na-ashburn`, `na-siliconvalley`, `na-toronto`
+- South America: `sa-saopaulo`
+
+### Example 4: TTL (Auto-Termination) Configuration
+
+**For development/testing instances that should be deleted after 7 days:**
+
+Add these tags to your CVM instances:
+```bash
+TaggerTTL: 7
+TaggerCreated: 2025-02-10
+```
+
+**For temporary demo instances (3 days):**
+```bash
+TaggerTTL: 3
+TaggerCreated: 2025-02-15T14:30:00Z
+```
+
+**For long-running test environments (30 days):**
+```bash
+TaggerTTL: 30
+TaggerCreated: 2025-01-01
+```
+
+**Behavior:**
+- Instance age is calculated as `current_date - TaggerCreated`
+- When age ≥ TaggerTTL days, instance is **terminated (deleted permanently)**
+- ⚠️ **WARNING**: Termination is irreversible! Data cannot be recovered.
+- Use `DRY_RUN=true` to test before enabling TTL feature in production
+
+**Recommended Use Cases:**
+- Development/testing VMs with automatic cleanup
+- Temporary demo environments
+- CI/CD ephemeral build agents
+- Cost control for forgotten instances
+
+### Example 5: Dry Run for Testing
 
 ```bash
 DRY_RUN=true
@@ -174,15 +262,16 @@ You have two options:
 
 #### Option 1: Automatic via tc-tagger-function (Recommended)
 
-Update [tc-tagger-function](https://github.com/tudorpaultoma/tc-tagger-function) to add both tags:
+Update [tc-tagger-function](https://github.com/tudorpaultoma/tc-tagger-function) to add all tags:
 
 ```python
 # In tc-tagger-function, modify the tag list:
 tags = [
     {"TagKey": "TaggerOwner", "TagValue": owner},
-    {"TagKey": "TaggerCreated", "TagValue": today},
+    {"TagKey": "TaggerCreated", "TagValue": today},  # Used for TTL calculation
     {"TagKey": "TaggerAutoOff", "TagValue": "YES"},
-    {"TagKey": "TaggerAutoStart", "TagValue": "YES"},  # Add this line
+    {"TagKey": "TaggerAutoStart", "TagValue": "YES"},
+    {"TagKey": "TaggerTTL", "TagValue": "7"},  # Optional: days until deletion
     {"TagKey": "TaggerProject", "TagValue": "n/a"}
 ]
 ```
@@ -193,17 +282,32 @@ tags = [
 1. Go to CVM Console
 2. Select instance
 3. Click "Edit Tags"
-4. Add both tags:
-   - Key: `TaggerAutoOff`, Value: `YES`
-   - Key: `TaggerAutoStart`, Value: `YES`
+4. Add required tags:
+   - **For start/stop management:**
+     - Key: `TaggerAutoOff`, Value: `YES`
+     - Key: `TaggerAutoStart`, Value: `YES`
+   - **For TTL auto-termination (optional):**
+     - Key: `TaggerTTL`, Value: `7` (or desired days)
+     - Key: `TaggerCreated`, Value: `2025-02-10` (creation date)
 
 **Via CLI:**
 ```bash
+# Start/Stop management only
 tccli tag TagResources \
   --Resource "qcs::cvm:ap-beijing:uin/123456:instance/ins-xxxxx" \
   --Tags '[
     {"TagKey":"TaggerAutoOff","TagValue":"YES"},
     {"TagKey":"TaggerAutoStart","TagValue":"YES"}
+  ]'
+
+# With TTL auto-termination
+tccli tag TagResources \
+  --Resource "qcs::cvm:ap-beijing:uin/123456:instance/ins-xxxxx" \
+  --Tags '[
+    {"TagKey":"TaggerAutoOff","TagValue":"YES"},
+    {"TagKey":"TaggerAutoStart","TagValue":"YES"},
+    {"TagKey":"TaggerTTL","TagValue":"7"},
+    {"TagKey":"TaggerCreated","TagValue":"2025-02-10"}
   ]'
 ```
 
@@ -235,12 +339,23 @@ python3 index.py
 
 The function logs detailed information about its operations:
 
+**Start/Stop Operations:**
 - Current time and office hours status
 - Action being taken (start or stop)
 - Instances found in each region with both tags
 - Status of each instance (RUNNING, STOPPED, etc.)
 - Start/stop operations performed
-- Any errors encountered
+
+**TTL Cleanup Operations:**
+- Instances found with TaggerTTL tag
+- Age calculation for each instance
+- Expiration status (expired vs. active)
+- Termination operations performed
+- ⚠️ Warnings when instances are terminated
+
+**Error Tracking:**
+- Any errors encountered during execution
+- Region-specific failures
 
 Check logs in the SCF console under "Log Query".
 
