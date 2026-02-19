@@ -273,12 +273,7 @@ def get_instances_for_start(region: str, cred: credential.Credential) -> List[Di
         return []
 
 
-def get_tagged_instances(region: str, cred: credential.Credential) -> List[Dict[str, Any]]:
-    """
-    DEPRECATED: Use get_instances_for_stop() or get_instances_for_start() instead.
-    Kept for backward compatibility.
-    """
-    return get_instances_for_start(region, cred)
+
 
 
 def get_instance_status(instance_ids: List[str], region: str, cred: credential.Credential) -> Dict[str, str]:
@@ -485,19 +480,51 @@ def get_ttl_instances(region: str, cred: credential.Credential) -> List[Dict[str
         return []
 
 
-def parse_instance_tags(tagged_resource: Dict[str, Any]) -> Dict[str, str]:
+def get_instance_tags(instance_ids: List[str], region: str, cred: credential.Credential) -> Dict[str, Dict[str, str]]:
     """
-    Parse tags from a tagged resource into a dict.
+    Get all tags for given instances from CVM API.
     
-    Returns dict of tag_key -> tag_value
+    Returns dict mapping instance_id -> {tag_key: tag_value}
     """
-    tags = {}
-    for tag in tagged_resource.get('Tags', []):
-        tag_key = tag.get('TagKey')
-        tag_value = tag.get('TagValue')
-        if tag_key and tag_value:
-            tags[tag_key] = tag_value
-    return tags
+    if not instance_ids:
+        return {}
+    
+    try:
+        http_profile = HttpProfile()
+        http_profile.endpoint = "cvm.tencentcloudapi.com"
+        client_profile = ClientProfile()
+        client_profile.httpProfile = http_profile
+        
+        client = cvm_client.CvmClient(cred, region, client_profile)
+        
+        req = cvm_models.DescribeInstancesRequest()
+        params = {
+            "InstanceIds": instance_ids
+        }
+        req.from_json_string(json.dumps(params))
+        
+        resp = client.DescribeInstances(req)
+        result = json.loads(resp.to_json_string())
+        
+        tags_map = {}
+        for instance in result.get('InstanceSet', []):
+            instance_id = instance.get('InstanceId')
+            tags = {}
+            for tag in instance.get('Tags', []):
+                tag_key = tag.get('Key')
+                tag_value = tag.get('Value')
+                if tag_key and tag_value:
+                    tags[tag_key] = tag_value
+            tags_map[instance_id] = tags
+            
+        return tags_map
+    
+    except Exception as e:
+        logger.error(f"Error getting instance tags in {region}: {e}")
+        return {}
+
+
+
 
 
 def is_instance_expired(tags: Dict[str, str]) -> tuple[bool, str]:
@@ -539,9 +566,9 @@ def is_instance_expired(tags: Dict[str, str]) -> tuple[bool, str]:
         age_days = (now - created_date).days
         
         is_expired = age_days >= ttl_days
-        reason = f"Age: {age_days} days, TTL: {ttl_days} days"
+        reason = f"Age: {age_days} days, TTL: {ttl_days} days, created: {created_str}, now: {now.strftime('%Y-%m-%d %H:%M:%S')}"
         
-        logger.info(f"Instance age check: {reason}, expired={is_expired}")
+        logger.info(f"TTL check: {reason}, expired={is_expired}")
         return is_expired, reason
     
     except Exception as e:
@@ -578,32 +605,49 @@ def process_ttl_region(region: str, cred: credential.Credential) -> Dict[str, An
             logger.info(f"No instances with TaggerTTL found in {region}")
             return stats
         
+        # Extract instance IDs
+        instance_ids = []
+        for instance_resource in ttl_instances:
+            resource_id = instance_resource.get('ResourceId')
+            if resource_id and resource_id.startswith('ins-'):
+                instance_ids.append(resource_id)
+        
+        if not instance_ids:
+            logger.info(f"No valid instance IDs found in {region}")
+            return stats
+        
+        # Get all tags for these instances from CVM API
+        instance_tags_map = get_instance_tags(instance_ids, region, cred)
+        
         # Check each instance for expiration
         expired_instance_ids = []
         
-        for instance_resource in ttl_instances:
-            resource_id = instance_resource.get('ResourceId')
-            if not resource_id:
-                continue
-            
-            # Parse tags
-            tags = parse_instance_tags(instance_resource)
+        for instance_id in instance_ids:
+            tags = instance_tags_map.get(instance_id, {})
+            logger.info(f"Checking TTL for instance {instance_id}, tags: TaggerTTL={tags.get('TaggerTTL')}, TaggerCreated={tags.get('TaggerCreated')}")
             
             # Check if expired
             is_expired, reason = is_instance_expired(tags)
             
             if is_expired:
-                logger.warning(f"Instance {resource_id} is EXPIRED: {reason}")
-                expired_instance_ids.append(resource_id)
+                logger.warning(f"Instance {instance_id} is EXPIRED: {reason}")
+                expired_instance_ids.append(instance_id)
                 stats['expired'] += 1
                 stats['instance_ids'].append({
-                    'instance_id': resource_id,
+                    'instance_id': instance_id,
+                    'status': 'expired',
                     'reason': reason,
                     'tags': tags
                 })
             else:
-                logger.info(f"Instance {resource_id} not expired: {reason}")
+                logger.info(f"Instance {instance_id} not expired: {reason}")
                 stats['skipped'] += 1
+                stats['instance_ids'].append({
+                    'instance_id': instance_id,
+                    'status': 'skipped',
+                    'reason': reason,
+                    'tags': tags
+                })
         
         # Terminate expired instances
         if expired_instance_ids:

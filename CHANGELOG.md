@@ -1,5 +1,38 @@
 # Changelog
 
+## Version 2.1.0 - TTL Cleanup and Enhanced Management
+
+### New Features
+- **TTL-Based Auto-Termination**: Automatically terminate instances after their lifetime expires
+  - `TaggerTTL:<days>` - Number of days before termination
+  - `TaggerCreated:<YYYY-MM-DD>` - Instance creation date
+  - Both tags required for TTL cleanup to work
+- **Improved Tag Detection**: Now queries CVM API directly for complete tag information
+- **Enhanced Debugging**: Added detailed time and office hours info to response body
+- **Better Resource Filtering**: Filters non-CVM resources (like SSH keys) from instance lists
+
+### Technical Improvements
+- Added `get_instance_tags()` function to fetch all tags from CVM API
+- Added `get_ttl_instances()` to find instances with TTL tags
+- Added `process_ttl_region()` for region-specific TTL cleanup
+- Added `is_instance_expired()` to calculate instance age and expiration
+- Added `terminate_instances()` function for instance deletion
+- Improved logging with timezone-aware timestamps
+- Fixed Tag API limitation by using CVM API for complete tag data
+
+### IAM Policy Updates
+- Added `cvm:TerminateInstances` permission (required for TTL cleanup)
+
+### Bug Fixes
+- Fixed issue where Tag API only returned filtered tags, not all instance tags
+- Fixed resource ID extraction to handle non-CVM resources
+- Improved office hours detection with better logging
+
+### Breaking Changes
+None - all existing functionality remains backward compatible
+
+---
+
 ## Version 2.0.0 - Two-Tag Auto-Management System
 
 ### Major Changes
@@ -11,12 +44,13 @@
   - `TaggerAutoStart:YES` - Required for auto-start
 - **Bidirectional Management**: Function now both starts AND stops instances based on time
 
-#### 🔄 Behavior Changes
-- **Previous**: Only stopped instances outside office hours
-- **Now**: 
+#### 🔄 Behavior Changes  
+- **For Auto-Stop**: Only `TaggerAutoOff:YES` is required
+- **For Auto-Start**: BOTH `TaggerAutoOff:YES` AND `TaggerAutoStart:YES` are required
+- **Behavior**:
   - IN office hours → Starts stopped instances with both tags
-  - OUTSIDE office hours → Stops running instances with both tags
-  - Instances without BOTH tags → No action taken
+  - OUTSIDE office hours → Stops running instances with TaggerAutoOff:YES
+  - Instances without required tags → No action taken
 
 #### 🔧 Technical Updates
 - Added `start_instances()` function
@@ -43,11 +77,11 @@ If you're upgrading from v1.0:
 
 ### Breaking Changes
 
-⚠️ **Important**: Instances will NO LONGER be managed unless they have BOTH tags:
-- `TaggerAutoOff:YES`
-- `TaggerAutoStart:YES`
+⚠️ **Important Tag Requirements**:
+- **For Stop**: Only `TaggerAutoOff:YES` is required
+- **For Start**: BOTH `TaggerAutoOff:YES` AND `TaggerAutoStart:YES` are required
 
-Instances with only one tag will be ignored.
+If you want instances to only stop (not auto-start), just use `TaggerAutoOff:YES`.
 
 ---
 
