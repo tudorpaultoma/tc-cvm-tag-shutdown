@@ -1,5 +1,27 @@
 # Changelog
 
+## Version 2.2.0 - Safety Checks, Auto-Renewal Disable, Build Script
+
+### New Features
+- **TTL Deletion Safety Gates**: Instances are only terminated when ALL three conditions are met:
+  - `TaggerCanDelete` = `YES` (default: NO — protected)
+  - `TaggerProject` = `n/a` (active projects are protected)
+  - TTL expired (age ≥ TaggerTTL days)
+- **Auto-Renewal Disable**: Prepaid instances that cannot be terminated via API automatically have their auto-renewal flag disabled (`NOTIFY_AND_MANUAL_RENEW`)
+- **`build_scf.sh`**: New build script following the tc-resource-reporter pattern (replaces `deploy.sh`)
+
+### Improvements
+- **Minimal logging**: Removed verbose output; only actionable logs are printed
+- **Compact response JSON**: Removed debug info and per-region stats from response body
+
+### IAM Policy Updates
+- Added `cvm:ModifyInstancesRenewFlag` permission
+
+### Bug Fixes
+- **Critical**: Fixed TTL deletion ignoring `TaggerCanDelete` and `TaggerProject` tags — instances with `TaggerCanDelete:NO` or active projects were being deleted
+
+---
+
 ## Version 2.1.0 - TTL Cleanup and Enhanced Management
 
 ### New Features

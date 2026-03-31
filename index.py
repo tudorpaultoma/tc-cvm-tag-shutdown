@@ -564,7 +564,12 @@ def get_instance_tags(instance_ids: List[str], region: str, cred: credential.Cre
 
 def is_instance_expired(tags: Dict[str, str]) -> tuple[bool, str]:
     """
-    Check if instance has exceeded its TTL.
+    Check if instance is eligible for TTL deletion.
+    
+    ALL three conditions must be met:
+    1. TaggerCanDelete = YES
+    2. TaggerProject = n/a
+    3. TTL expired (age >= TaggerTTL days since TaggerCreated)
     
     Args:
         tags: Dict of tag_key -> tag_value
@@ -572,6 +577,16 @@ def is_instance_expired(tags: Dict[str, str]) -> tuple[bool, str]:
     Returns:
         Tuple of (is_expired: bool, reason: str)
     """
+    # Safety check: TaggerCanDelete must be YES (default: NO)
+    can_delete = tags.get('TaggerCanDelete', 'NO').strip().upper()
+    if can_delete != 'YES':
+        return False, f"TaggerCanDelete={can_delete} - protected"
+    
+    # Safety check: TaggerProject must be "n/a" (case-insensitive)
+    project = tags.get('TaggerProject', '').strip().lower()
+    if project != 'n/a':
+        return False, f"TaggerProject={tags.get('TaggerProject', '')} - active project"
+    
     # Check if TaggerTTL tag exists - REQUIRED
     ttl_str = tags.get('TaggerTTL')
     if not ttl_str:
@@ -614,9 +629,10 @@ def process_ttl_region(region: str, cred: credential.Credential) -> Dict[str, An
     """
     Process TTL cleanup for a specific region.
     
-    Terminates instances that have exceeded their TTL based on:
-    - TaggerTTL: Number of days (default 7)
-    - TaggerCreated: Instance creation date
+    Terminates instances only when ALL conditions are met:
+    - TaggerCanDelete: YES
+    - TaggerProject: n/a
+    - TaggerTTL + TaggerCreated: age exceeds TTL days
     """
     
     stats = {
